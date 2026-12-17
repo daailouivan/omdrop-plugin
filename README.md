@@ -20,11 +20,16 @@ The bash and Python programs use `tomllib`, built into Python 3.11+, to read TOM
 
 ## Install
 
+This fork (`daailouivan/omdrop-plugin`, branch `feat/paste-to-send`) adds a paste-to-send field at the top of the **Send a file** drawer in the Omdrop panel so you can paste text, URLs, or clipboard images directly to send to a nearby device (pasted text is passed via the `OMDROP_PASTE_TEXT` environment variable rather than stdin to avoid Quickshell `Process` hangs; leaving the field empty keeps the normal file picker).
+
 ```bash
-omarchy plugin add https://github.com/netmojo-systems/omdrop-plugin.git
+omarchy plugin add https://github.com/daailouivan/omdrop-plugin.git
+git -C ~/.config/omarchy/plugins/netmojo.omdrop fetch origin feat/paste-to-send
+git -C ~/.config/omarchy/plugins/netmojo.omdrop checkout -B feat/paste-to-send --track origin/feat/paste-to-send
+omarchy-restart-shell
 ```
 
-Answer yes when it asks to enable the plugin. The icon, a triangle dropping into a box, appears on the right of the bar. To move it, run `omarchy bar move netmojo.omdrop --section center`.
+Answer yes when `omarchy plugin add` asks to enable the plugin. The icon, a triangle dropping into a box, appears on the right of the bar. To move it, run `omarchy bar move netmojo.omdrop --section center`.
 
 On first use, the panel opens a terminal that asks for your password to:
 
