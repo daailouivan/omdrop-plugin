@@ -198,8 +198,10 @@ Panel {
   readonly property var cursorTargets: {
     if (!usable) return []
     var targets = ["header", "send"]
-    if (radarOpen)
+    if (radarOpen) {
+      targets.push("pasteField")
       for (var i = 0; i < peerRows.count; i++) targets.push("peer:" + peerRows.get(i).mac)
+    }
     if (received.length > 0) targets.push("received")
     if (receivedOpen)
       for (var r = 0; r < received.length; r++) targets.push("received:" + received[r].path)
@@ -227,7 +229,7 @@ Panel {
   }
 
   function rowHolding(key) {
-    if (key.indexOf("peer:") === 0) return "send"
+    if (key.indexOf("peer:") === 0 || key === "pasteField") return "send"
     if (key === "slider") return "window"
     if (key.indexOf("sender:") === 0 || key === "senderField" || key === "everyone" || key === "contacts") return "audience"
     if (key.indexOf("openLinks:") === 0) return "openLinks"
@@ -1211,8 +1213,168 @@ Panel {
   }
   readonly property bool sendActive: sendProc.running && sendChosen
 
+  // ------------------------------------------------------- paste to send
+  //
+  // The box under "Send a file": text (or a link) typed or pasted there, or an
+  // image pasted with Ctrl+V, goes to whichever device is clicked next, in
+  // place of the file chooser. An image cannot sit in a text field, so Ctrl+V
+  // first asks wl-paste what the clipboard holds; an image is saved to
+  // $XDG_RUNTIME_DIR/omdrop-paste and shown as a thumbnail, anything else is
+  // pasted as text. Temp files are removed once the send is over, or when the
+  // paste is cleared.
+  property string pastedImagePath: ""
+  property string pasteTempPath: ""     // the file this send is reading
+  property bool pasteSending: false     // this send came from the paste box
+  property bool pasteClearText: false   // empty the box once the send is over
+  property string pastePendingMac: ""   // device waiting for its text file
+  readonly property string pasteDir: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omdrop-paste"
+
+  readonly property bool pasteHasContent: pastedImagePath !== "" || pasteField.text.trim() !== ""
+
+  function removePasteFiles(paths) {
+    var list = paths.filter(function(p) { return p !== "" && p.indexOf(root.pasteDir + "/") === 0 })
+    if (list.length === 0) return
+    pasteRmProc.exec(["rm", "-f", "--"].concat(list))
+  }
+
+  function clearPaste() {
+    if (pasteSending && sendProc.running) return
+    root.removePasteFiles([pastedImagePath])
+    pastedImagePath = ""
+    pasteField.text = ""
+  }
+
+  function handlePaste() {
+    if (pasteClipProc.running) return
+    pasteClipProc.running = true
+  }
+
+  function startPasteSend(mac, args, label) {
+    var named = peers.filter(function(p) { return p.mac === mac })
+    sendingTo = mac
+    sendingName = named.length ? named[0].name : ""
+    sendStatus = "Sending " + label + "…"
+    sendChosen = true     // no chooser: the payload is already known
+    sendFailed = false
+    sendDone = false
+    sendingFile = label
+    sendClose.stop()
+    pasteSending = true
+    sendProc.command = [root.cli, "send", "--to", mac].concat(args)
+    sendProc.running = true
+  }
+
+  // Called when a send from the paste box is over, however it ended.
+  function finishPasteSend() {
+    if (!pasteSending) return
+    pasteSending = false
+    root.removePasteFiles([pasteTempPath])
+    if (pasteTempPath !== "" && pasteTempPath === pastedImagePath) pastedImagePath = ""
+    pasteTempPath = ""
+    if (pasteClearText) pasteField.text = ""
+    pasteClearText = false
+  }
+
+  Process {
+    id: pasteClipProc
+    command: ["bash", "-c",
+      'dir="\${XDG_RUNTIME_DIR:-/tmp}/omdrop-paste"; ' +
+      'types=$(wl-paste --list-types 2>/dev/null); t=""; ' +
+      'for c in image/png image/jpeg image/webp; do ' +
+      '  if printf "%s\\n" "$types" | grep -qx -- "$c"; then t=$c; break; fi; done; ' +
+      '[ -n "$t" ] || exit 3; ' +
+      'mkdir -p -m 700 "$dir" && chmod 700 "$dir" || exit 4; ' +
+      'case $t in image/png) ext=png ;; image/jpeg) ext=jpg ;; *) ext=webp ;; esac; ' +
+      'f="$dir/clip-$(date +%s%N).$ext"; ' +
+      'if wl-paste --type "$t" > "$f" && [ -s "$f" ]; then chmod 600 "$f"; printf "%s\\n" "$f"; ' +
+      'else rm -f -- "$f"; exit 4; fi']
+    stdout: StdioCollector {
+      id: pasteClipOut
+      waitForEnd: true
+    }
+    onExited: function(code) {
+      if (code === 0) {
+        var path = pasteClipOut.text.trim()
+        if (path !== "") {
+          root.removePasteFiles([root.pastedImagePath])
+          root.pastedImagePath = path
+          pasteField.text = ""
+          return
+        }
+      }
+      // No image on the clipboard (or it could not be saved): paste as text.
+      if (root.pastedImagePath !== "") {
+        root.removePasteFiles([root.pastedImagePath])
+        root.pastedImagePath = ""
+      }
+      pasteField.paste()
+    }
+  }
+
+  Process { id: pasteRmProc }
+
+  // The text goes in through the environment, never on a command line.
+  Process {
+    id: pasteTextProc
+    // The text travels in the child's environment, never on a command line.
+    environment: ({ OMDROP_PASTE_TEXT: pasteField.text })
+    command: ["python3", "-c",
+      "import os, sys\n" +
+      "d = sys.argv[1]\n" +
+      "os.makedirs(d, mode=0o700, exist_ok=True)\n" +
+      "os.chmod(d, 0o700)\n" +
+      "p = os.path.join(d, 'Pasted text.txt')\n" +
+      "fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n" +
+      "with os.fdopen(fd, 'w', encoding='utf-8') as fh:\n" +
+      "    fh.write(os.environ.get('OMDROP_PASTE_TEXT', ''))\n" +
+      "print(p)\n",
+      root.pasteDir]
+    stdout: StdioCollector {
+      id: pasteTextOut
+      waitForEnd: true
+    }
+    onExited: function(code) {
+      var mac = root.pastePendingMac
+      root.pastePendingMac = ""
+      var path = pasteTextOut.text.trim()
+      if (code !== 0 || path === "" || mac === "") {
+        root.sendingTo = ""
+        root.sendStatus = ""
+        return
+      }
+      root.pasteTempPath = path
+      root.pasteClearText = true
+      root.startPasteSend(mac, [path], "pasted text")
+    }
+  }
+
   function sendTo(mac) {
-    if (sendProc.running) return
+    if (sendProc.running || pasteTextProc.running) return
+    if (root.pastedImagePath !== "") {
+      root.pasteTempPath = root.pastedImagePath
+      root.pasteClearText = false
+      root.startPasteSend(mac, [root.pastedImagePath], "pasted image")
+      return
+    }
+    var pasted = pasteField.text.trim()
+    if (pasted !== "") {
+      if (/^https?:\/\/\S+$/.test(pasted)) {
+        root.pasteTempPath = ""
+        root.pasteClearText = true
+        root.startPasteSend(mac, [pasted], "pasted link")
+      } else {
+        var named = peers.filter(function(p) { return p.mac === mac })
+        sendingTo = mac
+        sendingName = named.length ? named[0].name : ""
+        sendStatus = "Preparing pasted text…"
+        sendChosen = true
+        sendFailed = false
+        sendDone = false
+        root.pastePendingMac = mac
+        pasteTextProc.running = true
+      }
+      return
+    }
     var named = peers.filter(function(p) { return p.mac === mac })
     sendingTo = mac
     sendingName = named.length ? named[0].name : ""
@@ -1260,7 +1422,7 @@ Panel {
       }
     }
     onExited: function(code) {
-      root.open()
+      if (!root.pasteSending) root.open()
       // A cancelled chooser is exit 1 with nothing said: no send, no message.
       // A send the person cancelled is not a failure either; the row just
       // goes back to being a row.
@@ -1269,8 +1431,10 @@ Panel {
         root.sendCancelled = false
         root.sendingTo = ""
         root.sendStatus = ""
+        root.finishPasteSend()
         return
       }
+      root.finishPasteSend()
       root.sendFailed = code !== 0
       root.sendDone = code === 0
       if (root.sendDone) sendClose.restart()
@@ -1477,6 +1641,12 @@ Panel {
   // Send to peers opens only when asked, so it collapses whenever the panel
   // closes -- except when the panel has only stepped aside for a chooser,
   // which it does mid-send and comes back from with the send's row showing.
+  onRadarOpenChanged: {
+    if (radarOpen) return
+    if (pasteField.activeFocus) keyCatcher.forceActiveFocus()
+    if (!pasteSending && !pasteTextProc.running) root.clearPaste()
+  }
+
   onOpenedChanged: {
     if (opened && !busy) root.refreshStatus()
     if (!opened && !sendProc.running && !pickingDir) radarOpen = false
@@ -1554,7 +1724,7 @@ Panel {
       // The catcher sees keys before its descendants, so while a text field
       // is being typed into it must stand aside: otherwise Enter and Space
       // toggle Omdrop, d and n act, and h/j/k/l/x never reach the field.
-      blocked: nameField.activeFocus || senderField.activeFocus || removeConfirm.opened
+      blocked: nameField.activeFocus || senderField.activeFocus || pasteField.activeFocus || removeConfirm.opened
       Keys.onPressed: function(event) {
         if (removeConfirm.handleKey(event)) event.accepted = true
       }
@@ -1681,6 +1851,110 @@ Panel {
               id: radarColumn
               width: parent.width
               spacing: Style.space(10)
+
+              // Paste text or an image here, then click a device to send it.
+              Item {
+                id: pasteBox
+                width: parent.width
+                implicitHeight: pasteField.implicitHeight
+
+                TextField {
+                  id: pasteField
+                  onVisibleChanged: if (!visible && activeFocus) keyCatcher.forceActiveFocus()
+                  hasCursor: root.cursorTarget === "pasteField"
+                  onHoveredChanged: root.hoverCursor("pasteField", hovered)
+                  onActiveFocusChanged: if (activeFocus && root.cursorTargets.indexOf("pasteField") >= 0) root.cursorTarget = "pasteField"
+                  anchors.left: parent.left
+                  anchors.leftMargin: root.rowInset
+                  anchors.right: parent.right
+                  anchors.rightMargin: root.rowInset
+                  foreground: root.foreground
+                  placeholderText: root.pastedImagePath !== "" ? "" : "Paste text or image, then pick a device"
+                  readOnly: root.pastedImagePath !== "" || root.pasteSending
+                  trailingPadding: pasteClear.visible ? pasteClear.width + Style.space(6) : 0
+                  // Ctrl+V may carry an image, which a text field cannot hold.
+                  Keys.onPastePressed: function(event) {
+                    event.accepted = true
+                    root.handlePaste()
+                  }
+                  Keys.onEscapePressed: {
+                    if (root.pasteHasContent) root.clearPaste()
+                    keyCatcher.forceActiveFocus()
+                  }
+                }
+
+                // The pasted image, shown where the text would be.
+                Row {
+                  visible: root.pastedImagePath !== ""
+                  anchors.left: pasteField.left
+                  anchors.leftMargin: pasteField.leftPadding
+                  anchors.verticalCenter: pasteField.verticalCenter
+                  anchors.right: pasteClear.left
+                  anchors.rightMargin: Style.space(6)
+                  spacing: Style.space(8)
+                  clip: true
+
+                  Rectangle {
+                    width: Math.max(Style.space(20), pasteField.implicitHeight - Style.space(10))
+                    height: width
+                    radius: Style.space(3)
+                    color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08)
+                    clip: true
+                    anchors.verticalCenter: parent.verticalCenter
+
+                    Image {
+                      anchors.fill: parent
+                      source: root.pastedImagePath !== "" ? "file://" + root.pastedImagePath : ""
+                      fillMode: Image.PreserveAspectCrop
+                      cache: false
+                      asynchronous: true
+                      smooth: true
+                    }
+                  }
+
+                  Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Pasted image"
+                    textFormat: Text.PlainText
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                  }
+                }
+
+                Rectangle {
+                  id: pasteClear
+                  visible: root.pasteHasContent && !root.pasteSending
+                  anchors.right: pasteField.right
+                  anchors.rightMargin: Style.space(4)
+                  anchors.verticalCenter: pasteField.verticalCenter
+                  width: Style.space(20); height: width
+                  radius: width / 2
+                  color: pasteClearMouse.containsMouse ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent"
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: "×"
+                    color: pasteClearMouse.containsMouse ? root.foreground : root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                  }
+
+                  MouseArea {
+                    id: pasteClearMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.clearPaste()
+                  }
+
+                  PanelToolTip {
+                    visible: pasteClearMouse.containsMouse
+                    text: "Clear"
+                    fontFamily: root.fontFamily
+                  }
+                }
+              }
 
               // What the radar is doing, until there is nothing left to say:
               // searching until a device is heard, resolving until the first
